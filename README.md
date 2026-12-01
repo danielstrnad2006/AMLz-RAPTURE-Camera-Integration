@@ -231,17 +231,79 @@ python app.py --connect 192.168.10.2        # the camera PC's address; :port if 
 
 ### Clocks
 
-The plate angles from AMCF only fit the pictures if the AMCF PC and the camera PC agree on the time. Let
-one be the time source and the other follow it, over the same cable. On Ubuntu that's `chrony`:
+The plate angles from AMCF only fit the pictures if the AMCF PC and the camera PC agree on the time. This
+matters: the plate turns at up to 30°/s between sectors, so 10 ms is 0.3°, about 0.3 mm at the parts. On
+2026-11-30 the clocks weren't synchronised, and the fitted delays (about −0.2 s) absorb the difference for
+that recording.
 
-- **Time source:** in `/etc/chrony/chrony.conf`, add `allow 192.168.10.0/24` and `local stratum 8`.
-- **Follower:** add `server <source address> iburst`.
-- **Check:** `chronyc tracking` shows the remaining offset, typically well under 1 ms on a direct cable.
+The **Windows AMCF PC is the time source** (its clock stamps `events.csv` and the camera_sync file). The
+**Linux camera PC follows it** with `chrony` over the LAN cable (addresses as above: 192.168.10.1 /
+192.168.10.2, prefix 24, no gateway, no DNS).
 
-On Windows, `w32tm /config /manualpeerlist:<source address> /syncfromflags:manual /update` reaches a few
-milliseconds. This matters: the plate turns at up to 30°/s between sectors, so 10 ms is 0.3°, about 0.3 mm
-at the parts. On 2026-11-30 the clocks weren't synchronised, and the fitted delays (about −0.2 s) absorb
-the difference for that recording.
+**Windows, once (PowerShell as administrator):**
+
+```powershell
+reg add HKLM\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\NtpServer /v Enabled /t REG_DWORD /d 1 /f
+reg add HKLM\SYSTEM\CurrentControlSet\Services\W32Time\Config /v AnnounceFlags /t REG_DWORD /d 5 /f
+reg add HKLM\SYSTEM\CurrentControlSet\Services\W32Time\Config /v LocalClockDispersion /t REG_DWORD /d 0 /f
+sc.exe config w32time start= auto
+net stop w32time; net start w32time
+New-NetFirewallRule -DisplayName "NTP server" -Direction Inbound -Protocol UDP -LocalPort 123 -Action Allow -Profile Any
+New-NetFirewallRule -DisplayName "Ping in" -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Allow -Profile Any
+w32tm /config /manualpeerlist:time.windows.com /syncfromflags:manual /reliable:yes /update
+net stop w32time; net start w32time
+w32tm /resync
+w32tm /query /status
+```
+
+- **NtpServer Enabled:** turns on the time server part of the Windows Time service.
+- **AnnounceFlags 5 / `/reliable:yes`:** Windows announces itself as a reliable source.
+- **`time.windows.com`:** Windows follows it while it has internet, so both PCs also have the real time.
+  Without internet, `w32tm /config /syncfromflags:NO /reliable:yes /update` (then restart w32time) serves
+  its own clock instead.
+- **LocalClockDispersion 0:** without it, a free-running Windows reports its own clock as ±10 s
+  uncertain.
+- **Ping:** Windows blocks incoming ping by default, so ping from Linux times out although NTP works.
+- **Check:** `w32tm /query /status` should show `Leap Indicator: 0(no warning)` and Stratum 3 to 5.
+  `Root Dispersion` stays large (~8 s after syncing with time.windows.com); Linux allows for that below.
+- **"Access denied":** the window isn't running as administrator.
+
+**Linux, once:**
+
+```bash
+sudo apt install chrony        # usually already there; replaces systemd-timesyncd
+echo "server 192.168.10.1 iburst prefer trust" | sudo tee /etc/chrony/sources.d/amcf.sources
+echo "maxdistance 16" | sudo tee /etc/chrony/conf.d/amcf.conf     # no conf.d: tee -a /etc/chrony/chrony.conf
+# Windows PC as the only source: switch Ubuntu's internet sources off
+for f in /etc/chrony/sources.d/*.sources; do [ "$f" != /etc/chrony/sources.d/amcf.sources ] && sudo mv "$f" "$f.disabled"; done
+sudo systemctl restart chrony
+```
+
+- **`maxdistance 16`:** chrony accepts at most 3 s of root dispersion by default and shows the Windows PC as
+  `^?` (answers, not used). The offset itself is measured over the cable, so this costs no accuracy.
+- **Only source:** with Ubuntu's internet sources on as well, chrony prefers them (`^x` or `^-` for the
+  Windows PC) despite `prefer trust`. For the recordings only the difference between the two PCs counts.
+  Following the Windows PC directly keeps it under 1 ms. Following separate internet servers leaves each
+  PC's own error, often 10 to 50 ms with Windows' time service.
+- **Off the cable:** the clock keeps running with the drift chrony has learned, a fraction of a second per
+  day. For a long time away, switch the internet sources back on, and off again before the next print:
+
+```bash
+for f in /etc/chrony/sources.d/*.disabled; do sudo mv "$f" "${f%.disabled}"; done; sudo systemctl restart chrony
+```
+
+**Check before each print (Linux):**
+
+```bash
+chronyc sources -v           # only ^* 192.168.10.1  (* = in use; ^? = answers but not used; ^x = disagrees)
+chronyc tracking             # "System time": the remaining offset, well under 1 ms on a direct cable
+sudo chronyc ntpdata 192.168.10.1   # if ^?: Leap status, Stratum, Root dispersion of the Windows PC
+```
+
+`Reach` in `chronyc sources` is octal: 377 means the last 8 queries were answered, 0 means none were. A name
+like a router's instead of 192.168.10.1 is only a DNS lookup from the other network (`chronyc -n sources`
+shows the address). With synchronised clocks, measure the camera delays again (`THERMAL_DELAY` /
+`OPTICAL_DELAY` in recording.py); the −0.19 / −0.16 s of 2026-11-30 include that day's clock difference.
 
 ### Monitored areas from a sliced job (defect detection)
 

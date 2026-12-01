@@ -16,8 +16,10 @@ Cameras without any window (background service), reachable from the network:
 Firewall, if Ubuntu's is on (once):
     sudo ufw allow from 192.168.10.0/24 to any port 8765
 
-Clock sync with the AMCF PC (once, see README "Clocks"), then check:
-    chronyc tracking
+Clock: follows the Windows AMCF PC (time source) with chrony; set up once as in README "Clocks".
+Check before each print:
+    chronyc sources -v        (^* 192.168.10.1 = in use)
+    chronyc tracking          ("System time" = remaining offset, well under 1 ms)
 
 
 WINDOWS PC (remote control)

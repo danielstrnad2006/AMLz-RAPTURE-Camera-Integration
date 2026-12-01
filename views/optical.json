@@ -1,36 +1,35 @@
 {
   "size": [
-    84.245,
-    63.181
+    101.253,
+    75.953
   ],
   "center": [
-    -22.7442,
-    -50.4373
+    -21.3472,
+    -49.4175
   ],
-  "omega": 50.2837,
+  "omega": 50.8882,
   "dist": [
-    -0.024221,
-    -0.000281,
-    0.000245,
-    -0.000783,
-    0.000462
+    -0.040499,
+    0.015563,
+    0.001259,
+    -0.001724,
+    -0.008562
   ],
-  "folder": "2026-11-25_14-52-06",
+  "folder": "2026-11-27_16-24-10",
   "square_mm": 8.0,
-  "pictures_used": 24,
-  "pictures": 24,
-  "corners": 1325,
-  "rms_px": 0.608,
-  "rms_mm": 0.025,
-  "max_px": 2.441,
-  "reach": 0.742,
+  "pictures_used": 14,
+  "pictures": 15,
+  "corners": 911,
+  "rms_px": 1.909,
+  "rms_mm": 0.0944,
+  "max_px": 4.873,
+  "reach": 0.692,
   "alignment": {
-    "picture": "2026-11-25_14-56-23.png",
-    "points": 10,
-    "rms_mm": 0.1505,
-    "max_mm": 0.2689,
+    "picture": "2026-11-27_16-26-16.png",
+    "points": 12,
+    "rms_mm": 0.245,
+    "max_mm": 0.5231,
     "zoom": 1.0
   },
-  "saved": "2026-11-25 15:00:50",
-  "moved": "center and omega turned 90 deg counter-clockwise about the plate centre on 2026-11-25 (were [-50.4373, 22.7442], 320.2837)"
+  "saved": "2026-11-27 16:29:46"
 }

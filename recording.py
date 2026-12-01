@@ -20,8 +20,10 @@ before it arrived: THERMAL_DELAY / OPTICAL_DELAY (to be measured, see the README
 match, the clocks of the camera PC and the AMCF PC must agree (synchronised over the LAN, e.g. chrony).
 
 Afterwards:  python recording.py recordings/<start> --angles amcf_log.csv [--areas] [--every N]
-The AMCF log is a CSV with a header: a time column (unix seconds, or milliseconds, or an ISO date/time:
-local time unless it names a zone) and an angle column (deg; --angle-scale 0.01 for 1/100 deg). Each
+(per area one picture per layer and timelapses: postprocess.py, app.py > Post-processing)
+The AMCF log is its camera_sync_<time>.csv (see postprocess.load_log), or a CSV with a header: a time column
+(unix seconds, or milliseconds, or an ISO date/time: local time unless it names a zone) and an angle column
+(deg; --angle-scale 0.01 for 1/100 deg). Each
 camera's frame gets the plate angle interpolated at its own time (ANGLE_SIGN, ANGLE_ZERO turn the AMCF
 angle into our plate rotation), written to rotations.csv; --areas then puts the pictures into every area
 (skipping the ones an area has already). Without --angles the rotation recorded with each pair is used.
@@ -44,10 +46,18 @@ from dual_camera import FramePair, placeholder
 
 RECORDING_DIR = Path(__file__).resolve().parent / "recordings"
 INDEX = ("frame", "timestamp", "thermal_time", "optical_time", "rotation_deg", "thermal_file", "optical_file")
-THERMAL_DELAY = 0.0      # s between the exposure and the arrival of a thermal frame (not measured yet)
-OPTICAL_DELAY = 0.0      # s, the same for the optical camera (USB webcam: probably 0.1 to 0.4 s)
-ANGLE_SIGN = 1.0         # our plate rotation = ANGLE_SIGN * (AMCF angle - ANGLE_ZERO); both still to be
-ANGLE_ZERO = 0.0         # checked with a mark on the plate (the cameras may turn with the A axis: sign -1?)
+# A frame's time minus the angle log's time of the same moment, s: how long before its arrival the frame was
+# exposed + how far the camera PC's clock is ahead of the AMCF PC's. Measured on the print of 2026-11-30 (the
+# faceplates' outlines on the edges in the pictures taken while the plate turned at 30 deg/s, three stretches
+# of the print: thermal -0.19 / -0.19 / -0.17, optical -0.20 / -0.13 / -0.15); the clocks were not synchronised
+# then, so check them on the next recording (post-processing window: the parts on their outlines).
+THERMAL_DELAY = -0.19
+OPTICAL_DELAY = -0.16
+# Our plate rotation = ANGLE_SIGN * (A - ANGLE_ZERO), A = the AMCF A axis angle. The cameras turn with the A axis:
+# -1. ANGLE_ZERO = the A angle at which the views' machine frame and the 3MF's frame agree: 338.0 deg, from the
+# faceplates' outlines in the optical pictures taken while the plate stood still (2026-11-30).
+ANGLE_SIGN = -1.0
+ANGLE_ZERO = 338.0
 MAX_GAP = 3.0            # s: a picture between two log entries further apart than this gets no angle
 
 
@@ -272,7 +282,11 @@ def main():
              if times else ""))
     log = None
     if args.angles:
-        log = load_angles(args.angles, args.time_column, args.angle_column, args.angle_scale)
+        if "plc_time_ms" in Path(args.angles).open(encoding="utf-8-sig").readline():    # AMCF's camera_sync_*.csv
+            from postprocess import load_log
+            log = load_log(args.angles)[:2]
+        else:
+            log = load_angles(args.angles, args.time_column, args.angle_column, args.angle_scale)
         turned = np.array(rotations(rows, log, args.sign, args.zero), float)
         print(f"{args.angles}: {len(log[0])} angles, {datetime.fromtimestamp(log[0][0]):%H:%M:%S} to "
               f"{datetime.fromtimestamp(log[0][-1]):%H:%M:%S}; pairs with an angle: thermal "

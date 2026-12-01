@@ -53,10 +53,11 @@ COLUMNS = ("time", "timestamp", "rotation_deg", "thermal_mean_C", "thermal_min_C
 NUMBERS = COLUMNS[1:9]
 
 
-def new_area(name, corners, **info):
+def new_area(name, corners, root=None, **info):
     """A new area `name` with the polygon `corners` [(x', y') mm, ...] in the plate's frame (2 corners =
     the rectangle between them), stored as areas/<name>/area.json with `info` (e.g. the 3MF job and
-    island it comes from, see defect_detection.py). Returns the area (dict)."""
+    island it comes from, see defect_detection.py). `root`: another folder than areas/ (postprocess.py:
+    a recording's own areas). Returns the area (dict)."""
     name = re.sub(r'[<>:"/\\|?*]', "_", name.strip()).strip(". ")     # a valid folder name on Windows
     corners = [(float(x), float(y)) for x, y in corners]
     if len(corners) == 2:
@@ -66,7 +67,7 @@ def new_area(name, corners, **info):
         raise ValueError("the area needs a name")
     if len(corners) < 3 or abs(cv2.contourArea(np.float32(corners))) < 0.01:
         raise ValueError("an area needs at least 3 corners around some surface (or 2 for a rectangle)")
-    folder = AREA_DIR / name
+    folder = Path(root or AREA_DIR) / name
     if folder.exists():
         raise ValueError(f"there is an area '{name}' already")
     area = {"name": name, "corners": [[round(x, 3), round(y, 3)] for x, y in corners], "steps": dict(AREA_STEP),
@@ -76,10 +77,10 @@ def new_area(name, corners, **info):
     return {**area, "folder": folder}
 
 
-def load_areas():
-    """All areas in areas/, oldest first (dicts as from new_area; the name is the folder's)."""
+def load_areas(root=None):
+    """All areas in areas/ (or `root`), oldest first (dicts as from new_area; the name is the folder's)."""
     areas = []
-    for path in AREA_DIR.glob("*/area.json"):
+    for path in Path(root or AREA_DIR).glob("*/area.json"):
         try:
             areas.append({**json.loads(path.read_text(encoding="utf-8")), "name": path.parent.name, "folder": path.parent})
         except ValueError:

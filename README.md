@@ -49,7 +49,7 @@ python app.py                                  # Windows
 ~/miniconda3/envs/rapture/bin/python app.py    # Linux
 ```
 
-Every window has the same tabs: **Live**, **Calibration**, **Alignment** and **Areas**.
+Every window has the same tabs: **Live**, **Calibration**, **Alignment**, **Areas** and **Post-processing**.
 
 | Window | What it does |
 |---|---|
@@ -57,6 +57,7 @@ Every window has the same tabs: **Live**, **Calibration**, **Alignment** and **A
 | Calibration | Fits each camera's zoom and lens distortion from pictures of a checkerboard lying flat in the print plane (the engraved board with 8 mm squares by default, for both cameras). Save puts the result in use. |
 | Alignment | Makes the optical camera agree with the thermal one: click the same feature in both pictures, then Fit and Save. The thermal camera is the reference. |
 | Areas | Draw areas on the build plate (in the plate's own millimetres) and record their history: thermal (°C) and optical pictures, the average temperature and the mean temperature over time. Each picture goes into every area, with lens distortion removed. |
+| Post-processing | After a print: a picture recording with the AMCF job folder. Shows the job's first layer, makes areas from its parts (or draw your own), and extracts one picture per layer from each camera into an area, plus a timelapse video of it. No cameras needed. |
 
 ### Background service
 
@@ -141,12 +142,61 @@ Each camera's frame gets the angle interpolated at its own time, minus that came
 frames of one pair are up to 0.4 s apart, so this matters. The angles are written to `rotations.csv`. A
 pair is never put into an area twice, so the command can be run again after adding areas.
 
-Two things still need setting, once, at the top of `recording.py`:
-- **`ANGLE_SIGN`, `ANGLE_ZERO`:** how the AMCF angle turns into our plate rotation. Check them with a mark
-  on the plate at a known angle. The cameras may turn with the A axis, in which case the sign is −1.
-- **`THERMAL_DELAY`, `OPTICAL_DELAY`:** how long before its arrival each camera's frame was exposed. Record
-  the turning plate with a mark on it and process with delay 0. The mark then appears shifted by
-  speed × delay, so the delay is the shift divided by the speed.
+AMCF's own angle log, `camera_sync_<time>.csv` in the job folder, works too (see below).
+
+The constants at the top of `recording.py` were measured on the print of 2026-11-30:
+- **`ANGLE_SIGN = -1`, `ANGLE_ZERO = 338.0`:** plate rotation = −(A − 338.0°). The cameras turn with the A
+  axis. 338.0° is the A angle at which the 3MF's frame lies where the views put the plate. It comes from
+  the faceplates' outlines in optical pictures taken while the plate stood still, on three stretches of
+  the print (338.1°, 338.0°, 337.9°).
+- **`THERMAL_DELAY = -0.19`, `OPTICAL_DELAY = -0.16`:** each camera's frame time minus the angle log's time
+  of the same moment, in seconds. This includes how far the camera PC's clock was off the AMCF PC's that
+  day, so check it on the next recording. It is fitted from pictures taken while the plate turned at 30°/s.
+
+### After a print: post-processing
+
+Copy the AMCF job folder (with the `.3mf`, `camera_sync_<time>.csv` and `events.csv`) into the
+recording's folder, then open **Post-processing** in the app (it needs no cameras, and works with
+`--connect` too):
+
+1. **Inputs:** the newest recording opens, with the job and the angle log found inside it. Use **Open …**
+   for others.
+2. **Areas:** **Areas from the job** makes one area per melted island of the job's first layer, one per
+   part. **New area (N)** draws one by clicking on the plate, as in the Areas window. They're stored in
+   `recordings/<start>/areas/`.
+3. **Extract layers (E):** for the selected area (or **All areas**), one picture per layer from each
+   camera, plus `timelapse.mp4`, one frame per layer at 5 per second. About 100 s per area for 130
+   layers.
+4. **Check:** the plate shows the selected layer's whole pictures with the job's scan vectors and outlines
+   over them. If the parts don't lie on their outlines, correct **A at rotation 0** (moves everything round)
+   or a camera's **delay** (moves only pictures taken while the plate turned), then extract again.
+
+**Layers.** The plate turns once per layer, so a layer of an area is one pass of it under the cameras. For
+each layer, each camera's picture is chosen in this order:
+- it shows the whole area;
+- the plate stood still (no blur);
+- the area is in that camera's **wedge**, the part of the machine where its pictures are best (set in the
+  window, drawn on the plate);
+- the area is nearest the middle of the wedge.
+
+Standing still comes before the wedge because the optical camera's rolling shutter stretches a part
+passing at 30°/s by about 9 mm. The thermal camera's pictures of a moving part are fine. A broken thermal
+frame, one that reads far hotter or colder all over than its neighbours, is skipped for the layer's next
+best. That happened twice in the 2026-11-30 recording.
+
+**Output** in `recordings/<start>/areas/<area>/`:
+- the area's history, as in the Areas window;
+- `layers.csv`: per layer, the z height, which frame each camera's picture came from, when, and the plate's
+  speed then;
+- `timelapse.mp4`: the thermal picture (one colour scale for all layers) next to the optical one.
+
+The settings are kept per recording in `postprocess.json`.
+
+Without the window:
+```
+python postprocess.py recordings/<start> --job-areas --all     # areas from the job, extract all of them
+python postprocess.py recordings/<start> --area "<name>"       # one area
+```
 
 ### Cameras on another PC (Linux camera PC, controlled from Windows)
 
@@ -189,8 +239,9 @@ one be the time source and the other follow it, over the same cable. On Ubuntu t
 - **Check:** `chronyc tracking` shows the remaining offset, typically well under 1 ms on a direct cable.
 
 On Windows, `w32tm /config /manualpeerlist:<source address> /syncfromflags:manual /update` reaches a few
-milliseconds. At about 1.3°/s, 10 ms is 0.01°, far below what the optical camera's 0.4 s between frames
-already limits.
+milliseconds. This matters: the plate turns at up to 30°/s between sectors, so 10 ms is 0.3°, about 0.3 mm
+at the parts. On 2026-11-30 the clocks weren't synchronised, and the fitted delays (about −0.2 s) absorb
+the difference for that recording.
 
 ### Monitored areas from a sliced job (defect detection)
 
@@ -233,6 +284,7 @@ that moment.
 | `area_history.py` | Areas and their history |
 | `defect_detection.py` | Monitored areas from a sliced 3MF job |
 | `recording.py` | Continuous recording of whole pictures; putting them into the areas with AMCF angles |
+| `postprocess.py` | After a print: AMCF angle log and job, one picture per layer per area, timelapses |
 | `link_test.py` | Signal tests through the slipring: the USB extender link, or Ethernet strands between two network ports (Linux); results in `linktest/` |
 | `capture_dual_video.py` | Clip and timelapse recording |
 | `views/` | The camera views in use (`thermal.json`, `optical.json`) |

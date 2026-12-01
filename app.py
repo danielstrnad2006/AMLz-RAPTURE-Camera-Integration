@@ -42,6 +42,7 @@ import threading
 import tkinter as tk
 import tkinter.font as tkfont
 import traceback
+import types
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -54,15 +55,20 @@ import matplotlib.patheffects as pe
 import numpy as np
 from matplotlib import font_manager
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from matplotlib.collections import LineCollection
 from matplotlib.figure import Figure
+from matplotlib.patches import Polygon, Wedge
 
 import dual_camera
-from area_history import delete_entry, draw_history, load_areas, load_history, thermal_average
+import postprocess
+import recording
+from area_history import (delete_entry, draw_history, load_areas, load_history, new_area, picture_outline,
+                          thermal_average)
 from camera_service import HOST, RemoteService, Service, remember, serve
 from dual_camera import (BOARD_SQUARE, CALIBRATION_DIR, PICTURE_DIR, PLATE_R_INNER, PLATE_R_OUTER, VIEW_DIR,
                          _sample, align_view, calibrate_folder, load_pair, read_view, save_board_picture,
                          save_view)
-from plate_plot import PALETTE, draw_plate, edge, plate_layers, rgba
+from plate_plot import COLOURS, PALETTE, draw_plate, edge, plate_layers, rgba
 
 CAMERAS = ("thermal", "optical")
 PREVIEW_SIZE = (1280, 480)     # px, live view at start-up (shrinks with the window)
@@ -275,7 +281,17 @@ def card(parent, title=None, **pack):
 
 
 def plot_tools(canvas, parent, background=PAGE):
-    """matplotlib's toolbar (zoom, pan, coordinates under the mouse) for `canvas`, in `parent`, still to be placed."""
+    """matplotlib's toolbar (zoom, pan, coordinates under the mouse) for `canvas`, in `parent`, still to be placed.
+    Also keeps the figure as large as the canvas: on a scaled Windows screen matplotlib doubles the figure's dpi
+    when the canvas appears (device pixel ratio 2 at 200%) and fits it again only when the canvas changes size,
+    which a canvas packed into less room than it asks for never does: the figure stayed twice too large, cut off."""
+    widget = canvas.get_tk_widget()
+
+    def fit():
+        w, h = widget.winfo_width(), widget.winfo_height()
+        if w > 1 and h > 1 and (abs(canvas.figure.bbox.width - w) > 1 or abs(canvas.figure.bbox.height - h) > 1):
+            canvas.resize(types.SimpleNamespace(width=w, height=h))
+    widget.bind("<Map>", lambda _: widget.after_idle(fit), "+")    # after matplotlib's own <Map> binding
     tools = NavigationToolbar2Tk(canvas, parent, pack_toolbar=False)
     for widget in (tools, *tools.winfo_children()):
         try:
@@ -410,7 +426,8 @@ class App:
         self.calibration = None            # the calibration window, while open
         self.alignment = None              # the alignment window, while open
         self.areas = None                  # the areas window, while open
-        self.shown = -1                    # number of the live picture on screen
+        self.postprocess = None            # the post-processing window, while open
+        self.shown = -1                   # number of the live picture on screen
         self.picture_every = tk.StringVar(value="1")   # s between recorded whole pictures (0 = every new one)
         self.chips = []                    # per window: its state chip labels (add_chips)
         self.chips_shown = None            # what they show
@@ -492,7 +509,8 @@ class App:
     def tabs(self):
         """The tab bar of every window: one tab per window, in the order of the work."""
         return [("Live", self.show_live), ("Calibration", self.open_calibration),
-                ("Alignment", self.open_alignment), ("Areas", self.open_areas)]
+                ("Alignment", self.open_alignment), ("Areas", self.open_areas),
+                ("Post-processing", self.open_postprocess)]
 
     def show_live(self):
         self.root.deiconify()
@@ -633,11 +651,19 @@ class App:
             self.areas.win.deiconify()
             self.areas.win.lift()
 
+    def open_postprocess(self):
+        """Works on this PC's recordings/ (no cameras needed; also with --connect)."""
+        if self.postprocess is None:
+            self.postprocess = PostProcess(self)
+        else:
+            self.postprocess.win.deiconify()
+            self.postprocess.win.lift()
+
     def views_changed(self):
         """A view was put in use (Save in the calibration or alignment window)."""
         self.views.configure(text=f"Views in use:  thermal = {view_source('thermal')},  "
                                   f"optical = {view_source('optical')}")
-        for window in (self.calibration, self.alignment, self.areas):
+        for window in (self.calibration, self.alignment, self.areas, self.postprocess):
             if window is not None:
                 window.views_changed()
 
@@ -1895,6 +1921,528 @@ class Areas:
                   "Stop recording)")
         self.closed = True
         self.app.areas = None
+        self.win.destroy()
+
+
+class PostProcess:
+    """Post-processing window (postprocess.py): a picture recording with the AMCF angle log and the sliced job.
+    Left the job's first layer on the plate with the areas (from the job's islands, or drawn as in the Areas
+    window) and the cameras' wedges; right the selected area's layers: one picture per layer from each camera,
+    the thermal average, the mean temperature over the layers. The plate also shows the selected layer's whole
+    pictures, so one sees whether the parts lie on their outlines (sign, zero, delays right). Drawing areas and
+    going through the layers work as in the Areas window (its methods, with the same attribute names)."""
+
+    DPI = 75
+    FIELDS = ((("zero", "A at rotation 0", "deg"), ("sign", "sign", ""), ("fps", "timelapse", "layers/s")),   # rows
+              (("thermal delay", "delay: thermal", "s"), ("optical delay", "optical", "s")),
+              (("thermal from", "wedge: thermal", ""), ("thermal to", "to", "deg"), ("optical from", "optical", ""),
+               ("optical to", "to", "deg")))
+
+    def __init__(self, app):
+        self.app = app
+        self.win = win = tk.Toplevel(app.root)
+        win.title("RAPTURE cameras: post-processing")
+        self.folder = None                 # the recording (recordings/<start>)
+        self.frames = []                   # its index.csv (recording.load_index)
+        self.shapes = {}                   # picture (height, width) per camera
+        self.settings = None               # postprocess.load_settings
+        self.log_data = self.job = None    # load_log, load_job (in a worker)
+        self.areas, self.selected = [], None
+        self.rows, self.index, self.layers = [], -1, {}    # the selected area's history (layers), the one shown, layers.csv
+        self.pair, self.plate_layers = None, ()    # the shown layer's pictures on the plate
+        self.plate_busy, self.plate_next = False, None
+        self.busy = self.closed = self.drawing = False
+        self.plate_ax = self.time_ax = None
+        self.marks, self.typing = [], None
+        self.vars = {key: tk.StringVar() for row in self.FIELDS for key, _, _ in row}
+        self.name, self.corners = tk.StringVar(), tk.StringVar()
+        self.paths = {key: tk.StringVar() for key in ("recording", "angles", "job")}
+
+        app.add_chips(toolbar(win, "Post-processing", app.tabs()))
+        page = ttk.Frame(win, style="Page.TFrame", padding=12)
+        page.pack(fill="both", expand=True)
+        bottom = ttk.Frame(page, style="Page.TFrame")
+        bottom.pack(side="bottom", fill="x", pady=(12, 0))
+        self.inputs_panel(card(bottom, "Recording", side="left", fill="y"))
+        self.areas_panel(card(bottom, "Areas", side="left", fill="y", padx=(12, 0)))
+        app.log.box(card(bottom, "Log", side="left", fill="both", expand=True, padx=(12, 0)), 8).pack(
+            fill="both", expand=True)
+        top = ttk.Frame(page, style="Page.TFrame")
+        top.pack(fill="both", expand=True)
+        top.rowconfigure(0, weight=1)
+        for column, weight in ((0, 2), (1, 3)):
+            top.columnconfigure(column, weight=weight, uniform="top")
+        left, right = ttk.Frame(top, style="Page.TFrame"), ttk.Frame(top, style="Page.TFrame")
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        right.grid(row=0, column=1, sticky="nsew")
+
+        plate = card(left, "First layer of the job", fill="both", expand=True)
+        self.plate_label = ttk.Label(plate.header, style="Muted.TLabel")
+        self.plate_label.pack(side="left", padx=12)
+        below = ttk.Frame(plate)
+        below.pack(side="bottom", fill="x")
+        self.plate_fig = Figure(facecolor=CARD, dpi=self.DPI)
+        self.plate_canvas = FigureCanvasTkAgg(self.plate_fig, plate)
+        self.plate_tools = plot_tools(self.plate_canvas, below, CARD)
+        self.plate_tools.pack(side="left")
+        self.plate_canvas.get_tk_widget().pack(fill="both", expand=True)
+        self.plate_canvas.mpl_connect("button_press_event", self.click)
+
+        layers = card(right, "Layers", fill="both", expand=True)
+        ttk.Button(layers.header, text="Delete this layer", style="Delete.TButton",
+                   command=self.delete_layer).pack(side="right")
+        for text, by in (("▶", 1), ("◀", -1)):
+            ttk.Button(layers.header, text=text, width=3, style="Minor.TButton",
+                       command=lambda by=by: self.step(by)).pack(side="right")
+        self.history_label = ttk.Label(layers.header, style="Muted.TLabel")    # after the buttons: it gives way
+        self.history_label.pack(side="left", padx=12)
+        below = ttk.Frame(layers)
+        below.pack(side="bottom", fill="x")
+        self.fig = Figure(facecolor=CARD, dpi=self.DPI, layout="constrained")
+        self.canvas = FigureCanvasTkAgg(self.fig, layers)
+        self.tools = plot_tools(self.canvas, below, CARD)
+        self.tools.pack(side="left")
+        self.entry_label = ttk.Label(below, style="Muted.TLabel")
+        self.entry_label.pack(side="right")
+        self.canvas.get_tk_widget().pack(fill="both", expand=True)
+        self.canvas.mpl_connect("button_press_event", self.pick)
+
+        for key, action in (("n", self.start_area), ("e", self.extract), ("<Left>", lambda: self.step(-1)),
+                            ("<Right>", lambda: self.step(1))):
+            win.bind(key, lambda event, action=action: isinstance(event.widget, tk.Entry) or action())
+        win.bind("<Return>", lambda _: self.finish())
+        win.bind("<Escape>", lambda _: self.cancel())
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        fit_to_screen(win, screen(win)[2:])
+        print("Post-processing: open a recording (the AMCF job folder with the 3MF and camera_sync_*.csv copied into "
+              "it is found by itself). Areas from the job makes one area per part; or New area (n) and click its "
+              "corners. Extract (e) takes one picture per layer from each camera into the selected area, and a "
+              "timelapse. The plate shows the layer's whole pictures: the parts must lie on their outlines, else "
+              "correct A at rotation 0 / the delays and extract again.")
+        recordings = sorted(p.parent for p in recording.RECORDING_DIR.glob("*/index.csv"))
+        if recordings:
+            self.open_recording(recordings[-1])
+        else:
+            self.redraw_plate()
+            self.show_history()
+
+    def inputs_panel(self, box):
+        rows = ttk.Frame(box)
+        rows.pack(fill="x")
+        for r, (key, text, command) in enumerate((("recording", "Recording", self.choose_recording),
+                                                  ("angles", "Angle log", self.choose_angles),
+                                                  ("job", "Job (3MF)", self.choose_job))):
+            ttk.Label(rows, text=text).grid(row=r, column=0, sticky="w", padx=(0, 8), pady=2)
+            ttk.Label(rows, textvariable=self.paths[key], style="Muted.TLabel", width=46).grid(row=r, column=1, sticky="w")
+            ttk.Button(rows, text="Open …", style="Minor.TButton", command=command).grid(row=r, column=2, sticky="w")
+        fields = ttk.Frame(box)
+        fields.pack(fill="x", pady=(8, 0))
+        for r, row in enumerate(self.FIELDS):
+            line = ttk.Frame(fields)
+            line.pack(fill="x", pady=2)
+            for c, (key, text, unit) in enumerate(row):
+                ttk.Label(line, text=text).pack(side="left", padx=(0 if c == 0 else 10, 6))
+                ttk.Entry(line, textvariable=self.vars[key], width=7).pack(side="left")
+                if unit:
+                    ttk.Label(line, text=unit, style="Muted.TLabel").pack(side="left", padx=(4, 0))
+                self.vars[key].trace_add("write", lambda *_: self.later())
+        self.input_state = ttk.Label(box, style="Muted.TLabel", wraplength="12c", justify="left")
+        self.input_state.pack(fill="x", pady=(6, 0))
+
+    def areas_panel(self, box):
+        frame = ttk.Frame(box)
+        frame.pack(fill="both", expand=True)
+        self.table = ttk.Treeview(frame, columns=("size", "layers"), height=3, selectmode="browse")
+        for column, text, width in (("#0", "name", 190), ("size", "size mm", 100), ("layers", "layers", 60)):
+            self.table.heading(column, text=text, anchor="w")
+            self.table.column(column, width=round(width * self.win.winfo_fpixels("1i") / 96), stretch=False, anchor="w")
+        bar = ttk.Scrollbar(frame, orient="vertical", command=self.table.yview)
+        self.table.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        self.table.pack(side="left", fill="both", expand=True)
+        self.table.bind("<<TreeviewSelect>>", lambda _: self.select())
+        new = ttk.Frame(box)
+        new.pack(fill="x", pady=(8, 0))
+        ttk.Label(new, text="New area").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(new, textvariable=self.name, width=16).grid(row=0, column=1, sticky="w")
+        ttk.Label(new, text="corners x' y' mm").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
+        ttk.Entry(new, textvariable=self.corners, width=34).grid(row=1, column=1, sticky="we", pady=(6, 0))
+        self.corners.trace_add("write", lambda *_: self.typed())
+        buttons = ttk.Frame(box)
+        buttons.pack(fill="x", pady=(8, 0))
+        self.extract_button = ttk.Button(buttons, text="Extract layers (E)", style="Main.TButton", command=self.extract)
+        self.extract_button.pack(side="left")
+        ttk.Button(buttons, text="All areas", command=lambda: self.extract(every=True)).pack(side="left", padx=(8, 0))
+        ttk.Button(buttons, text="Timelapse", command=self.make_timelapse).pack(side="left", padx=(8, 0))
+        ttk.Button(buttons, text="Delete area", style="Delete.TButton", command=self.delete_area).pack(side="right")
+        buttons = ttk.Frame(box)
+        buttons.pack(fill="x", pady=(8, 0))
+        ttk.Button(buttons, text="Areas from the job", style="Minor.TButton", command=self.from_job).pack(side="left")
+        self.new_button = ttk.Button(buttons, style="Minor.TButton", command=self.start_area)
+        self.new_button.pack(side="left", padx=(8, 0))
+        self.cancel_button = ttk.Button(buttons, text="Cancel (Esc)", style="Minor.TButton", command=self.cancel)
+        self.cancel_button.pack(side="left", padx=(8, 0))
+        self.area_state = ttk.Label(box, style="Muted.TLabel", wraplength="10c", justify="left")
+        self.area_state.pack(fill="x", pady=(6, 0))
+        self.update_buttons()
+
+    # Inputs ----------------------------------------------------------------------------------------------
+    def choose_recording(self):
+        chosen = filedialog.askdirectory(parent=self.win, title="Picture recording (the folder with index.csv)",
+                                         initialdir=recording.RECORDING_DIR if recording.RECORDING_DIR.exists() else None)
+        if chosen:
+            if not (Path(chosen) / "index.csv").exists():
+                print(f"{chosen}: no index.csv, not a picture recording (recording.py)")
+            else:
+                self.open_recording(Path(chosen))
+
+    def choose_angles(self):
+        self.choose_input("angles", "Angle log (AMCF camera_sync_*.csv)", [("CSV", "*.csv"), ("All files", "*.*")])
+
+    def choose_job(self):
+        self.choose_input("job", "Sliced job", [("3MF", "*.3mf"), ("All files", "*.*")])
+
+    def choose_input(self, key, title, types):
+        if self.folder is None:
+            return
+        chosen = filedialog.askopenfilename(parent=self.win, title=title, initialdir=self.folder, filetypes=types)
+        if chosen:
+            self.settings[key] = chosen
+            postprocess.save_settings(self.folder, self.settings)
+            self.load_inputs()
+
+    def open_recording(self, folder):
+        self.folder = Path(folder)
+        self.frames = recording.load_index(self.folder)
+        self.shapes = {c: postprocess.picture_shape(self.folder, self.frames, c) for c in CAMERAS}
+        self.settings = postprocess.load_settings(self.folder)
+        s = self.settings
+        values = {"zero": s["zero"], "sign": s["sign"], "fps": s["fps"]}
+        for c in CAMERAS:
+            values.update({f"{c} delay": s["delay"][c], f"{c} from": s["wedges"][c][0], f"{c} to": s["wedges"][c][1]})
+        self.typing = "loading"                        # filling the fields is no typing
+        for key, value in values.items():
+            self.vars[key].set(f"{value:g}")
+        self.typing = None
+        self.selected, self.index, self.pair, self.plate_layers = None, -1, None, ()
+        self.refresh()
+        self.load_inputs()
+
+    def load_inputs(self):
+        """The angle log and the job, read in a worker (the log has millions of rows: a few seconds)."""
+        s = self.settings
+        for key in ("angles", "job"):
+            self.paths[key].set(Path(s[key]).name if s[key] else "none found: Open …")
+        times = [r["timestamp"] for r in self.frames]
+        self.paths["recording"].set(f"recordings/{self.folder.name}  ({len(self.frames)} pairs)" if self.folder.parent
+                                    == recording.RECORDING_DIR else f"{self.folder}  ({len(self.frames)} pairs)")
+        self.input_state.configure(text="reading the angle log and the job ...")
+        self.log_data = self.job = None
+
+        def job():
+            from defect_detection import load_job  # imports pyplot: not at start-up
+
+            log = postprocess.load_log(s["angles"]) if s["angles"] else None
+            return log, load_job(s["job"]) if s["job"] else None
+
+        def done(result):
+            if self.closed or s is not self.settings:
+                return
+            self.log_data, self.job = result or (None, None)
+            text = []
+            if times:
+                text.append(f"{len(self.frames)} pairs {datetime.fromtimestamp(min(times)):%Y-%m-%d %H:%M:%S} to "
+                            f"{datetime.fromtimestamp(max(times)):%H:%M:%S}")
+            if self.log_data is not None:
+                t, a, _ = self.log_data
+                text.append(f"angles {datetime.fromtimestamp(t[0]):%H:%M:%S} to {datetime.fromtimestamp(t[-1]):%H:%M:%S}, "
+                            f"{(a[-1] - a[0]) / 360:.1f} turns")
+            elif s["angles"]:
+                text.append("the angle log could not be read (see the log)")
+            if self.job is not None:
+                used = [x["index"] - 1 for x in self.job["sectors"] if len(x["hatches"]) or x["contours"]]
+                text.append(f"{self.job['name']}: sectors of {self.job['sector_deg']:g}°, scan vectors in "
+                            f"{used[0]} to {used[-1]} of the first turn" if used else f"{self.job['name']}: no scan vectors")
+            self.input_state.configure(text="; ".join(text))
+            self.redraw_plate()
+        self.app.work(job, done)
+
+    def later(self):                                   # fields typed in: taken once typing pauses
+        if self.typing == "loading":
+            return
+        if self.typing:
+            self.win.after_cancel(self.typing)
+        self.typing = self.win.after(500, self.typed_settings)
+
+    def typed_settings(self):
+        self.typing = None
+        try:
+            v = {key: float(var.get()) for key, var in self.vars.items()}
+        except ValueError:
+            self.input_state.configure(text="The fields must be numbers")
+            return
+        if self.settings is None or v["sign"] not in (-1, 1) or v["fps"] <= 0:
+            self.input_state.configure(text="sign must be 1 or -1, the timelapse's layers/s more than 0")
+            return
+        s = self.settings
+        s.update(zero=v["zero"], sign=v["sign"], fps=v["fps"])
+        for c in CAMERAS:
+            s["delay"][c] = v[f"{c} delay"]
+            s["wedges"][c] = [v[f"{c} from"] % 360, v[f"{c} to"] % 360]
+        postprocess.save_settings(self.folder, s)
+        self.redraw_plate()
+
+    # Areas -----------------------------------------------------------------------------------------------
+    def root(self):
+        return self.folder / "areas"
+
+    def area(self):
+        return next((a for a in self.areas if a["name"] == self.selected), None)
+
+    def refresh(self):
+        self.areas = load_areas(self.root()) if self.folder else []
+        if self.area() is None:
+            self.selected, self.index = (self.areas[0]["name"] if self.areas else None), -1
+        self.table.delete(*self.table.get_children())
+        for i, area in enumerate(self.areas):
+            (x0, y0), (x1, y1) = np.min(area["corners"], 0), np.max(area["corners"], 0)
+            self.table.insert("", "end", iid=str(i), text=area["name"],
+                              values=(f"{x1 - x0:.1f} x {y1 - y0:.1f}", len(load_history(area))))
+            if area["name"] == self.selected:
+                self.table.selection_set(str(i))
+                self.table.see(str(i))
+        self.show_history()
+        self.mark()
+
+    # as in the Areas window: choosing an area, drawing a new one, going through the layers
+    select, new_corners, typed, start_area, cancel, click, step, pick = (
+        Areas.select, Areas.new_corners, Areas.typed, Areas.start_area, Areas.cancel, Areas.click, Areas.step, Areas.pick)
+
+    def from_job(self):
+        if self.job is None:
+            print("Post-processing: no job (3MF) read yet")
+            return
+        made = postprocess.job_areas(self.job, self.root())
+        print(f"{made} areas made from the job's islands in recordings/{self.folder.name}/areas/"
+              + ("" if made else " (they were there already)"))
+        self.refresh()
+
+    def finish(self):
+        if not self.drawing:
+            return
+        corners = self.new_corners()
+        try:
+            if corners is None or self.folder is None:
+                raise ValueError("no recording open" if self.folder is None else "the corners must be pairs of numbers x' y'")
+            area = new_area(self.name.get(), corners, self.root())
+        except (ValueError, OSError) as exc:
+            self.area_state.configure(text=f"Not created: {exc}")
+            return
+        self.drawing = False
+        self.corners.set("")
+        self.name.set("")
+        self.selected, self.index = area["name"], -1
+        self.area_state.configure(text="")
+        self.update_buttons()
+        self.refresh()
+
+    def update_buttons(self):
+        self.new_button.configure(text="Finish (Enter)" if self.drawing else "New area (N)")
+        self.cancel_button.state(["!disabled"] if self.drawing else ["disabled"])
+        self.extract_button.state(["disabled"] if self.busy else ["!disabled"])
+
+    def delete_area(self):
+        area = self.area()
+        if area is not None and messagebox.askyesno(
+                "Post-processing", f"Delete the area '{area['name']}' and its layers?", parent=self.win):
+            shutil.rmtree(area["folder"])
+            self.refresh()
+
+    # Extracting ------------------------------------------------------------------------------------------
+    def extract(self, every=False):
+        """One picture per layer and camera into the selected area (or all areas), and the timelapses."""
+        areas = self.areas if every else [a for a in (self.area(),) if a is not None]
+        if self.busy or not areas:
+            print("Post-processing: " + ("still extracting" if self.busy else "no area (Areas from the job, or New area)"))
+            return
+        if self.log_data is None:
+            print("Post-processing: no angle log read (Angle log: Open …)")
+            return
+        self.busy = True
+        self.update_buttons()
+        args = (self.folder, self.frames, self.log_data)
+        settings, shapes = json.loads(json.dumps(self.settings)), dict(self.shapes)   # as they are now
+
+        def job():
+            for area in areas:
+                print(f"{area['name']}: {postprocess.extract(*args, area, settings, shapes)} layers extracted")
+
+        def done(_):
+            self.busy = False
+            if not self.closed:
+                self.update_buttons()
+                self.index = -1
+                self.refresh()
+        print(f"Extracting {len(areas)} area{'s' * (len(areas) != 1)} (about half a minute each) ...")
+        self.app.work(job, done)
+
+    def make_timelapse(self):
+        area = self.area()
+        if area is not None and not self.busy:
+            self.app.work(lambda: postprocess.timelapse(area, self.settings["fps"]), lambda _: None)
+
+    # The plate -------------------------------------------------------------------------------------------
+    def redraw_plate(self):
+        fig = self.plate_fig
+        fig.clear()
+        draw_plate(fig, self.pair, self.plate_layers)
+        ax = self.plate_ax = fig.axes[0]
+        ax.set_autoscale_on(False)
+        if self.job is not None:                       # the first layer: scan vectors and outlines
+            hatches = np.vstack([s["hatches"] for s in self.job["sectors"]])
+            ax.add_collection(LineCollection(hatches.reshape(-1, 2, 2), colors=MUTED, linewidths=0.3, alpha=0.6, zorder=3))
+            ax.add_collection(LineCollection([c for s in self.job["sectors"] for c in s["contours"]], colors=TEXT,
+                                             linewidths=0.6, zorder=3))
+        for camera in CAMERAS if self.settings else ():   # wedges, turned with the plate as in the layer shown
+            rotation = self.pair.turned(camera) if self.pair else 0.0
+            w0, w1 = self.settings["wedges"][camera]
+            start, end = w0 - rotation, w0 + (w1 - w0) % 360 - rotation
+            ax.add_patch(Wedge((0, 0), PLATE_R_OUTER, start, end, width=PLATE_R_OUTER - PLATE_R_INNER,
+                               color=COLOURS[camera], alpha=0.1, lw=0, zorder=2))
+            ax.add_patch(Wedge((0, 0), PLATE_R_OUTER + 3, start, end, width=3, color=COLOURS[camera], lw=0, zorder=5))
+            middle = (start + end) / 2                 # the name along the rim, outside the plate
+            ax.text(*(PLATE_R_OUTER + 7) * np.array([np.cos(np.radians(middle)), np.sin(np.radians(middle))]),
+                    f"{camera} wedge", color=COLOURS[camera], fontsize=8, ha="center", va="center", zorder=8,
+                    rotation=middle % 180 - 90, rotation_mode="anchor")   # along the rim, never upside down
+            if self.pair is None and self.shapes.get(camera):     # where it looks with the plate at 0
+                outline = picture_outline(getattr(dual_camera, f"{camera.upper()}_VIEW"), tuple(self.shapes[camera]))
+                ax.add_patch(Polygon(outline, closed=True, fill=False, ec=COLOURS[camera], lw=1.2, zorder=4))
+        self.plate_tools.update()
+        self.marks = []
+        self.mark()
+
+    def show_layer(self):
+        """The shown layer's whole pictures on the plate (resampled in a worker; after the one being resampled)."""
+        area, row = self.area(), self.rows[self.index] if self.rows else None
+        layer = self.layers.get(row["stem"]) if row else None
+        if layer is None or not self.frames:
+            return
+        if self.plate_busy:
+            self.plate_next = True
+            return
+        self.plate_busy = True
+        self.plate_label.configure(text="putting the layer's pictures on the plate ...")
+        rows, folder = self.frames, self.folder
+
+        def job():
+            frames = {int(r["frame"]): k for k, r in enumerate(rows)}
+            picks = {c: frames.get(int(layer[f"{c}_frame"])) if layer[f"{c}_frame"] else None for c in CAMERAS}
+            info = {c: {"rotation": np.full(len(rows), np.nan)} for c in CAMERAS}
+            for c in CAMERAS:
+                if picks[c] is not None:
+                    info[c]["rotation"][picks[c]] = float(layer[f"{c}_rotation_deg"])
+            pair = postprocess.layer_pair(folder, rows, picks, info)
+            return pair, plate_layers(pair)
+
+        def done(result):
+            self.plate_busy = False
+            if self.closed:
+                return
+            if result is not None and area is self.area():
+                self.pair, self.plate_layers = result
+                self.redraw_plate()
+                self.plate_label.configure(text=f"layer {layer['layer']}: thermal frame {layer['thermal_frame'] or '-'}, "
+                                                f"optical frame {layer['optical_frame'] or '-'}")
+            if self.plate_next:
+                self.plate_next = False
+                self.show_layer()
+        self.app.work(job, done)
+
+    def mark(self):
+        """The areas (the selected one filled) and the corners of a new one over the plate."""
+        if self.plate_ax is None:
+            return
+        for artist in self.marks:
+            artist.remove()
+        self.marks = []
+        ax = self.plate_ax
+        halo = [pe.withStroke(linewidth=3.5, foreground="black", alpha=0.55)]
+        for i, area in enumerate(self.areas):
+            xy = np.vstack([area["corners"], area["corners"][:1]])
+            chosen, colour = area["name"] == self.selected, PALETTE[i % len(PALETTE)]
+            self.marks += ax.fill(*xy.T, color=TEAL if chosen else colour, alpha=0.15 if chosen else 0.08, lw=0, zorder=6)
+            self.marks += ax.plot(*xy.T, color=TEAL if chosen else colour, lw=2.5 if chosen else 1.5,
+                                  ls="-" if chosen else (0, (6, 4)), zorder=7,
+                                  path_effects=[pe.withStroke(linewidth=4.5, foreground="white")] if chosen else halo)
+            if chosen or len(self.areas) <= 30:
+                top = xy[xy[:, 1].argmax()]
+                self.marks.append(ax.text(top[0], top[1] + 1, area["name"].rsplit(" ", 1)[-1] if area.get("job") else area["name"],
+                                          color="white" if chosen else colour, fontsize=9, ha="center", va="bottom",
+                                          fontweight="bold" if chosen else "normal", zorder=8, path_effects=[
+                                              pe.withStroke(linewidth=3.5, foreground=TEAL if chosen else "black",
+                                                            alpha=1 if chosen else 0.55)]))
+        corners = self.new_corners() if self.drawing else None
+        if corners is not None and len(corners):
+            if len(corners) == 2:
+                (x0, y0), (x1, y1) = corners
+                corners = np.array([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+            xy = np.vstack([corners, corners[:1]]) if len(corners) > 2 else corners
+            self.marks += ax.plot(*xy.T, color="white", lw=1.5, ls="--", marker="o", ms=5, zorder=9, path_effects=halo)
+        self.plate_canvas.draw_idle()
+
+    def views_changed(self):
+        if self.rows:
+            self.show_layer()
+
+    # The layers ------------------------------------------------------------------------------------------
+    def show_history(self, reload=True):
+        area = self.area()
+        if reload:
+            self.rows = load_history(area) if area else []
+            self.layers = postprocess.load_layers(area) if area else {}
+        self.fig.clear()
+        self.tools.update()
+        self.time_ax = None
+        if area is None or not self.rows:
+            ax = self.fig.add_subplot()
+            ax.set_axis_off()
+            ax.text(0.5, 0.5, "No areas yet: Areas from the job, or New area (n)." if area is None else
+                    "Not extracted yet: Extract layers (e)", ha="center", va="center", color=MUTED, transform=ax.transAxes)
+            self.history_label.configure(text=area["name"] if area else "")
+            self.entry_label.configure(text="")
+        else:
+            self.time_ax = draw_history(self.fig, area, self.rows, self.index)
+            n = len(self.rows)
+            self.history_label.configure(text=f"{area['name']}: {n} layers"
+                                              + (", timelapse.mp4" if (area["folder"] / "timelapse.mp4").exists() else ""))
+            row = self.rows[self.index]
+            layer = self.layers.get(row["stem"], {})
+            text = f"layer {layer.get('layer', self.index % n + 1)} of {n}, {row['time'][:19]}"
+            if layer.get("z_mm") not in (None, "", "nan"):
+                text += f", z {float(layer['z_mm']):.2f} mm"
+            for c in CAMERAS:
+                if layer.get(f"{c}_frame"):
+                    speed = float(layer[f"{c}_speed_deg_s"])
+                    text += (f";  {c} frame {layer[f'{c}_frame']} " + ("standing" if speed < postprocess.SHARP else
+                             f"{speed:.0f}°/s") + ("" if layer[f"{c}_in_wedge"] == "1" else ", outside its wedge"))
+            self.entry_label.configure(text=text)
+            self.show_layer()
+        self.canvas.draw_idle()
+
+    def delete_layer(self):
+        area = self.area()
+        if area is None or not self.rows:
+            return
+        row = self.rows[self.index]
+        if messagebox.askyesno("Post-processing", f"Take the layer of {row['time'][:19]} out of '{area['name']}'? "
+                                                  "(Timelapse makes the video again without it.)", parent=self.win):
+            delete_entry(area, row)
+            self.index = min(self.index % len(self.rows), len(self.rows) - 2)
+            self.refresh()
+
+    def close(self):
+        self.closed = True
+        self.app.postprocess = None
         self.win.destroy()
 
 

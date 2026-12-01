@@ -47,9 +47,20 @@ Live view in a browser:  http://192.168.10.2:8765/api/live.mjpg
 All API calls:           http://192.168.10.2:8765/api
 
 
+AFTER A PRINT: POST-PROCESSING (per area one picture per layer + timelapse)
+--------------------------------------------------------------------------
+Copy the AMCF job folder (.3mf, camera_sync_<time>.csv, events.csv) into recordings/<start>/, then:
+    in the app: tab "Post-processing" (no cameras needed; also with --connect)
+or without the window:
+    python postprocess.py recordings/<start>                          what was found, the areas
+    python postprocess.py recordings/<start> --job-areas --all        areas from the job, extract them all
+    python postprocess.py recordings/<start> --area "<name>"          one area
+Results: recordings/<start>/areas/<area>/  (layers.csv, timelapse.mp4, the area's history)
+
+
 AFTERWARDS: PLATE ANGLE FROM AMCF
 ---------------------------------
-AMCF log = CSV with a time column (unix s / ms / ISO) and an angle column.
+AMCF log = its camera_sync_<time>.csv, or a CSV with a time column (unix s / ms / ISO) and an angle column.
     check how many pictures get an angle:
         python recording.py recordings/<start> --angles amcf_log.csv
     put them into all areas:
@@ -57,7 +68,7 @@ AMCF log = CSV with a time column (unix s / ms / ISO) and an angle column.
     angle in 1/100 deg:          add  --angle-scale 0.01
     column names not found:      add  --time-column <name> --angle-column <name>
     only every 5th pair:         add  --every 5
-    sign / zero of the angle:    add  --sign -1 --zero <deg>   (defaults ANGLE_SIGN / ANGLE_ZERO in recording.py)
+    sign / zero of the angle:    add  --sign -1 --zero <deg>   (defaults ANGLE_SIGN -1 / ANGLE_ZERO 338.0 in recording.py)
 (On Linux use ~/miniconda3/envs/rapture/bin/python instead of python.)
 
 
